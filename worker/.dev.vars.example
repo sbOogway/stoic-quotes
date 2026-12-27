@@ -1,0 +1,4 @@
+# For local runs: copy to .dev.vars. Never commit the filled-in copy.
+POSTFLARE_API_KEY=
+# Only logs the quote it would post. Keep this on locally: without it a local run posts for real.
+DRY_RUN=1

@@ -1,0 +1,10 @@
+# secrets
+.dev.vars*
+!.dev.vars.example
+.env*
+env
+trigger-token
+# local state
+.wrangler/
+node_modules/
+quotes.before-cleanup.db
