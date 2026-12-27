@@ -1,15 +1,15 @@
 # stoic-quotes
 
-About 5,000 quotes from the ancient Stoics in a SQLite database, and a Cloudflare Worker that posts one a day to Threads
+About 5,000 quotes from the ancient Stoics in a SQLite database, and scripts that schedule one a day on Threads
 through [Postflare](https://github.com/sbOogway/postflare).
 
 | File | |
 |---|---|
 | `quotes.db` | The database |
-| `quotes.d1.sql` | The same data as SQL, ready to import into Cloudflare D1 |
+| `quotes.d1.sql` | The same data as SQL |
 | `quotes.json` | The original collection it started from |
-| `worker/` | The Worker |
-| `migrations/` | One-off D1 schema changes, applied by hand |
+| `scripts/` | Schedules the posts in Postflare |
+| `migrations/` | One-off schema changes |
 | `questions/` | Batches of strategist questions (`UPDATE`s keyed by quote id) |
 
 ## Database
@@ -18,7 +18,8 @@ through [Postflare](https://github.com/sbOogway/postflare).
   `question` (strategist question appended to the post; added by `migrations/0001_add_question.sql`)
 - `authors`: `name`
 - `accounts`: `platform`, `username`
-- `posts`: which quote went out on which account, with the platform's post id
+- `posts`: which quote is `scheduled`, `posted` or `failed` on which account, when, and its Postflare and platform ids
+  (since `migrations/0002_track_scheduled_posts.sql`). A quote is used once per account, with one post per UTC day
 
 ```bash
 sqlite3 quotes.db "SELECT text, name, source FROM quotes JOIN authors ON authors.id = author_id
@@ -28,34 +29,28 @@ sqlite3 quotes.db "SELECT text, name, source FROM quotes JOIN authors ON authors
 Languages were detected automatically and quotes were not checked against the original works, so expect some
 misattributions and paraphrases.
 
-## Worker
+## Scripts
 
-Runs once a day (`crons` in `worker/wrangler.jsonc`, in UTC), picks an unused English quote that has a `question`
-and fits in a Threads post with it, publishes quote + author + question, and records it in `posts`.
-If no questioned quotes are left it fails loudly instead of posting a bare quote; add the next batch from `questions/`.
-
-Existing database? Apply the migration and the first question batch once, then deploy:
+They need Python 3.9+ and work on the D1 database. Copy `env.example` to `~/.config/stoic-quotes/env`, fill it in and
+`chmod 600` it.
 
 ```bash
-cd worker
-wrangler d1 execute stoic-quotes --remote --file ../migrations/0001_add_question.sql
-wrangler d1 execute stoic-quotes --remote --file ../questions/batch-001.sql
-wrangler deploy
+scripts/schedule.py --dry-run    # show what would be scheduled
+scripts/schedule.py --count 30   # schedule unused quotes that have a question, one per free day at 15:00 Rome time
+scripts/sync.py                  # mark posts as posted or failed, and record posts scheduled some other way
+python3 -m unittest discover tests
 ```
 
-```bash
-cd worker
-wrangler d1 create stoic-quotes        # put the id, your domain and your Postflare URL in wrangler.jsonc
-wrangler d1 execute stoic-quotes --remote --file ../quotes.d1.sql
-wrangler deploy
-wrangler secret put POSTFLARE_API_KEY
-wrangler secret put TRIGGER_TOKEN      # any long random string, e.g. from: openssl rand -hex 32
-```
+`schedule.py` syncs first and reserves each quote in D1 before calling Postflare. If an answer gets lost, the quote stays
+reserved: `sync.py` finds out whether it was scheduled, and `sync.py --release` frees it if it was not. Failed posts keep
+their quote and day reserved; delete the row from `posts` to use them again.
 
-Post on demand (at most one post per UTC day), or add `?dry=1` to only see a quote:
+`scripts/postflare.py` is a Postflare client for Muse's own environment and does not run elsewhere.
+
+New question batches and migrations are applied by hand, once, in order:
 
 ```bash
-curl -X POST -H "Authorization: Bearer $TRIGGER_TOKEN" https://<your-domain>/post
+wrangler d1 execute stoic-quotes --remote --file questions/batch-002.sql
 ```
 
 ## Sources
