@@ -8,3 +8,4 @@ trigger-token
 .wrangler/
 node_modules/
 quotes.before-cleanup.db
+__pycache__/

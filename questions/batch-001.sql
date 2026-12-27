@@ -1,7 +1,7 @@
 -- Batch 001: 30 strategist questions, one per quote id.
 -- Apply after migrations/0001_add_question.sql:
---   wrangler d1 execute stoic-quotes --remote --file ../questions/batch-001.sql
--- (from worker/). UPDATEs are idempotent; safe to re-run.
+--   wrangler d1 execute stoic-quotes --remote --file questions/batch-001.sql
+-- UPDATEs are idempotent; safe to re-run.
 -- Each question is written from the strategist angle: it reframes the quote as a
 -- decision, a position, or a move the reader has to make, and invites a reply.
 
