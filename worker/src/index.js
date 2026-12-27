@@ -1,5 +1,5 @@
-// Once a day (see "crons" in wrangler.jsonc): picks an unused quote from D1, publishes it to Threads through Postflare
-// and records the Threads post id in D1.
+// Once a day (see "crons" in wrangler.jsonc): picks an unused quote that has a strategist question from D1,
+// publishes quote + question to Threads through Postflare and records the Threads post id in D1.
 
 const MAX_LEN = 480; // Threads allows 500; leave some margin
 const MIN_LEN = 20; // skips stray fragments
@@ -40,15 +40,20 @@ async function run(env, now, dry = env.DRY_RUN === "1") {
     return { status: "already posted today" };
   }
 
+  // Only quotes with a question are eligible, and quote + author + question must fit the post.
+  // The +8 covers the two blank lines and the "— " before the author.
   const quote = await env.DB.prepare(
-    `SELECT q.id, trim(q.text) || char(10) || char(10) || '— ' || a.name AS content
+    `SELECT q.id, trim(q.text) || char(10) || char(10) || '— ' || a.name
+              || char(10) || char(10) || trim(q.question) AS content
      FROM quotes q JOIN authors a ON a.id = q.author_id
-     WHERE q.language = 'en' AND length(q.text) >= ? AND length(q.text) + length(a.name) + 4 <= ?
+     WHERE q.language = 'en' AND length(q.text) >= ?
+       AND q.question IS NOT NULL AND trim(q.question) <> ''
+       AND length(trim(q.text)) + length(a.name) + length(trim(q.question)) + 8 <= ?
        AND NOT EXISTS (SELECT 1 FROM posts p JOIN accounts ac ON ac.id = p.account_id
                        WHERE p.quote_id = q.id AND ac.platform = 'threads' AND ac.username = ?)
      ORDER BY random() LIMIT 1`,
   ).bind(MIN_LEN, MAX_LEN, account.username).first();
-  if (!quote) throw new Error("no unused quotes left");
+  if (!quote) throw new Error("no unused quotes with a question left; add a new batch from questions/");
 
   if (dry) {
     console.log(`DRY RUN, would post quote ${quote.id} to @${account.username}:\n${quote.content}`);

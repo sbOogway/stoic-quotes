@@ -9,10 +9,13 @@ through [Postflare](https://github.com/sbOogway/postflare).
 | `quotes.d1.sql` | The same data as SQL, ready to import into Cloudflare D1 |
 | `quotes.json` | The original collection it started from |
 | `worker/` | The Worker |
+| `migrations/` | One-off D1 schema changes, applied by hand |
+| `questions/` | Batches of strategist questions (`UPDATE`s keyed by quote id) |
 
 ## Database
 
-- `quotes`: `text`, `author_id`, `source` (citation, when known), `origin` (which collection it came from), `language`
+- `quotes`: `text`, `author_id`, `source` (citation, when known), `origin` (which collection it came from), `language`,
+  `question` (strategist question appended to the post; added by `migrations/0001_add_question.sql`)
 - `authors`: `name`
 - `accounts`: `platform`, `username`
 - `posts`: which quote went out on which account, with the platform's post id
@@ -27,8 +30,18 @@ misattributions and paraphrases.
 
 ## Worker
 
-Runs once a day (`crons` in `worker/wrangler.jsonc`, in UTC), picks an unused English quote that fits in a Threads post,
-publishes it and records it in `posts`.
+Runs once a day (`crons` in `worker/wrangler.jsonc`, in UTC), picks an unused English quote that has a `question`
+and fits in a Threads post with it, publishes quote + author + question, and records it in `posts`.
+If no questioned quotes are left it fails loudly instead of posting a bare quote; add the next batch from `questions/`.
+
+Existing database? Apply the migration and the first question batch once, then deploy:
+
+```bash
+cd worker
+wrangler d1 execute stoic-quotes --remote --file ../migrations/0001_add_question.sql
+wrangler d1 execute stoic-quotes --remote --file ../questions/batch-001.sql
+wrangler deploy
+```
 
 ```bash
 cd worker
