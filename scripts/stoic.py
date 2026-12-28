@@ -1,9 +1,12 @@
 """Shared by schedule.py and sync.py: config, D1 and Postflare access."""
 import json
 import os
+import re
 import shlex
 import stat
+import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -23,6 +26,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def wrangler_token():
+    """The token of the local wrangler login (short-lived, so fetched on every run), or None."""
+    try:
+        res = subprocess.run(["wrangler", "auth", "token", "--json"], capture_output=True, text=True, timeout=60)
+        return json.loads(res.stdout).get("token") if res.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def load_config():
     path = Path(os.environ.get("STOIC_CONFIG", Path.home() / ".config/stoic-quotes/env"))
     config = {}
@@ -34,6 +46,8 @@ def load_config():
             if sep and not key.lstrip().startswith("#"):
                 config[key.strip()] = " ".join(shlex.split(value, comments=True))
     config.update({k: v for k, v in os.environ.items() if k.startswith(("CF_", "POSTFLARE_"))})
+    if not config.get("CF_API_TOKEN"):
+        config["CF_API_TOKEN"] = wrangler_token()
     missing = [k for k in KEYS if not config.get(k)]
     if missing:
         sys.exit(f"error: {', '.join(missing)} not set in {path} (see env.example)")
@@ -67,19 +81,21 @@ class Client:
         return request(self.config["POSTFLARE_API_KEY"], method, f"{self.config['POSTFLARE_URL'].rstrip('/')}/api{path}", body)
 
     def account(self):
-        """The Threads account: (Postflare id, D1 id)."""
+        """The Postflare id of the Threads account."""
         wanted = self.config.get("POSTFLARE_ACCOUNT_ID")
         found = [a for a in self.postflare("GET", "/accounts")
                  if a["provider"] == "threads" and wanted in (None, "", a["id"])]
         if len(found) != 1:
             sys.exit(f"error: {len(found)} matching Threads accounts in Postflare, set POSTFLARE_ACCOUNT_ID to the right one")
-        [account] = found
-        username = account.get("username") or account["name"]
-        if account["status"] != "active":
-            sys.exit(f"error: @{username} needs attention in Postflare ({account['status']})")
-        self.d1("INSERT OR IGNORE INTO accounts (platform, username) VALUES ('threads', ?)", username)
-        rows, _ = self.d1("SELECT id FROM accounts WHERE platform = 'threads' AND username = ?", username)
-        return account["id"], rows[0]["id"]
+        if found[0]["status"] != "active":
+            sys.exit(f"error: the Threads account needs attention in Postflare ({found[0]['status']})")
+        return found[0]["id"]
+
+
+def same_words(text):
+    """The words of a text without case, accents and punctuation: equal for two versions of one sentence."""
+    text = unicodedata.normalize("NFKD", text).lower().replace("'", "").replace("\u2019", "")
+    return " ".join(re.findall(r"[^\W_]+", "".join(c for c in text if not unicodedata.combining(c))))
 
 
 def sql_time(ms):
