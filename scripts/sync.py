@@ -1,111 +1,80 @@
 #!/usr/bin/env python3
-"""Brings the posts table in D1 up to date with Postflare. Safe to run at any time; publishes nothing.
+"""Marks the quotes that are used in Postflare. Safe to run at any time; publishes nothing.
 
-  sync.py            mark scheduled posts as posted or failed, and add quote posts D1 does not know about
+  sync.py            record scheduled and published quotes, and free those whose post was cancelled or deleted
   sync.py --release  also free quotes whose request never reached Postflare (not while schedule.py is running)
 """
 import argparse
 
-from stoic import Client, HttpError, load_config, sql_time
-
-STATUS = {"scheduled": "scheduled", "publishing": "scheduled", "needs_check": "scheduled", "draft": "scheduled",
-          "published": "posted", "failed": "failed", "cancelled": "failed"}
+from stoic import Client, HttpError, load_config, same_words, sql_time
 
 
-def split_content(content):
-    """(quote, author) of a post made by these scripts or the old Worker, else None."""
-    text, sep, rest = content.partition("\n\n— ")
-    return (text, rest.split("\n")[0].strip()) if sep else None
-
-
-def quote_id(client, post):
-    parts = split_content(post["content"])
-    if not parts:
-        return None
-    rows, _ = client.d1("SELECT q.id FROM quotes q JOIN authors a ON a.id = q.author_id "
-                        "WHERE trim(q.text) = ? AND a.name = ?", *parts)
-    return rows[0]["id"] if rows else None
-
-
-def update(client, row, post):
-    """Copies the state of a Postflare post to its row. Returns whether anything changed."""
-    status, changed = STATUS[post["status"]], False
-    if post["status"] == "needs_check":
-        print(f"warning: Postflare can't tell whether {post['id']} went live, resolve it there")
-    elif post["status"] == "draft":
-        print(f"warning: {post['id']} is now a draft in Postflare; its quote and day stay reserved")
-    if row["postflare_id"] != post["id"]:
-        client.d1("UPDATE posts SET postflare_id = ? WHERE id = ?", post["id"], row["id"])
-        changed = True
-    if status == "posted" and row["status"] != "posted":
-        client.d1("UPDATE posts SET status = 'posted', post_id = ?, posted_at = ? WHERE id = ?",
-                  post["externalId"] or post["id"], sql_time(post["publishedAt"] or post["updatedAt"]), row["id"])
-        changed = True
-    elif status != row["status"] and row["status"] != "posted":
-        client.d1("UPDATE posts SET status = ? WHERE id = ?", status, row["id"])
-        changed = True
-    if post["scheduledAt"] and row["status"] != "posted" and sql_time(post["scheduledAt"]) != row["scheduled_at"]:
-        _, moved = client.d1("UPDATE OR IGNORE posts SET scheduled_at = ? WHERE id = ?", sql_time(post["scheduledAt"]), row["id"])
-        if not moved:
-            print(f"warning: {post['id']} was moved to {sql_time(post['scheduledAt'])[:10]}, which already has a post")
-        changed = changed or bool(moved)
-    if changed:
-        print(f"quote {row['quote_id']}: {status}" + (f" ({post['error']})" if post.get("error") else ""))
-    return changed
-
-
-def sync(client, account, account_row, release=False):
+def sync(client, account, release=False):
+    """Returns (number of changes, the account's posts that are not cancelled)."""
     # Newest first; 1000 is Postflare's maximum, almost three years of daily posts.
-    posts = [p for p in client.postflare("GET", f"/posts?accountId={account}&order=desc&limit=1000") if p["status"] != "draft"]
-    rows, _ = client.d1("SELECT * FROM posts WHERE account_id = ?", account_row)
-    by_id = {p["id"]: p for p in posts}
-    by_external = {p["externalId"]: p for p in posts if p["externalId"]}
-    changes, claimed, open_rows = 0, set(), {}
+    every = client.postflare("GET", f"/posts?accountId={account}&order=desc&limit=1000")
+    posts = {p["id"]: p for p in every if p["status"] != "cancelled"}
+    used, _ = client.d1("SELECT id, scheduled_at, posted_at, postflare_id FROM quotes "
+                        "WHERE scheduled_at IS NOT NULL OR posted_at IS NOT NULL")
+    known = {q["postflare_id"]: q for q in used if q["postflare_id"]}
+    waiting = {q["id"]: q for q in used if not q["postflare_id"] and not q["posted_at"]}
+    changes = 0
 
-    for row in rows:
-        post = by_id.get(row["postflare_id"]) or (by_external.get(row["post_id"]) if row["post_id"] else None)
-        if not post and row["postflare_id"] and row["status"] == "scheduled":
+    def save(quote, post):
+        when = sql_time(post["scheduledAt"]) if post["scheduledAt"] else quote.get("scheduled_at") or sql_time(post["createdAt"])
+        posted = quote.get("posted_at")
+        if post["status"] == "published" and not posted:
+            posted = sql_time(post["publishedAt"] or post["updatedAt"])
+        if (when, posted, post["id"]) == (quote.get("scheduled_at"), quote.get("posted_at"), quote.get("postflare_id")):
+            return 0
+        client.d1("UPDATE quotes SET scheduled_at = ?, posted_at = NULLIF(?, ''), postflare_id = ? WHERE id = ?",
+                  when, posted or "", post["id"], quote["id"])
+        print(f"quote {quote['id']}: " + (f"posted {posted}" if posted else f"scheduled for {when}"))
+        return 1
+
+    def free(quote, why):
+        client.d1("UPDATE quotes SET scheduled_at = NULL, postflare_id = NULL WHERE id = ? AND posted_at IS NULL", quote["id"])
+        print(f"quote {quote['id']}: free again, {why}")
+        return 1
+
+    for post_id, quote in known.items():
+        post = posts.get(post_id)
+        if not post and not quote["posted_at"]:
             try:
-                post = client.postflare("GET", f"/posts/{row['postflare_id']}")
+                post = client.postflare("GET", f"/posts/{post_id}")
             except HttpError as err:
                 if err.code != 404:
                     raise
-                print(f"quote {row['quote_id']}: failed (deleted in Postflare)")
-                client.d1("UPDATE posts SET status = 'failed' WHERE id = ?", row["id"])
-                changes += 1
-        if post:
-            claimed.add(post["id"])
-            changes += update(client, row, post)
-        elif not row["postflare_id"] and row["status"] == "scheduled":
-            open_rows[row["quote_id"]] = row
-
-    # Posts no row refers to: answers that got lost, or posts scheduled some other way. Live ones first.
-    unclaimed = sorted((p for p in posts if p["id"] not in claimed), key=lambda p: STATUS[p["status"]] == "failed")
-    for post in unclaimed:
-        quote = quote_id(client, post)
-        if quote in open_rows:
-            changes += update(client, open_rows.pop(quote), post)
-        elif quote and STATUS[post["status"]] != "failed":
-            when = sql_time(post["scheduledAt"] or post["publishedAt"] or post["createdAt"])
-            _, added = client.d1("INSERT OR IGNORE INTO posts (account_id, quote_id, status, scheduled_at, postflare_id) "
-                                 "VALUES (?, ?, 'scheduled', ?, ?)", account_row, quote, when, post["id"])
-            if not added:
-                print(f"warning: {post['id']} repeats quote {quote} or shares {when[:10]} with another post, not recorded")
+            if not post or post["status"] == "cancelled":
+                changes += free(quote, "its post was cancelled or deleted")
                 continue
-            changes += 1
-            print(f"quote {quote}: added, scheduled for {when}")
-            if STATUS[post["status"]] == "posted":
-                new, _ = client.d1("SELECT * FROM posts WHERE postflare_id = ?", post["id"])
-                update(client, new[0], post)
+        if post:
+            changes += save(quote, post)
 
-    for quote, row in open_rows.items():
+    # Posts no quote refers to: answers that got lost, or quotes posted some other way. Matched by their words.
+    unknown = [p for p in posts.values() if p["id"] not in known]
+    if unknown:
+        taken = {q["id"]: q for q in used if q["id"] not in waiting}
+        by_words = {}
+        for q in client.d1("SELECT id, text FROM quotes ORDER BY id")[0]:
+            by_words.setdefault(same_words(q["text"]), []).append(q["id"])
+        for post in unknown:
+            ids = by_words.get(same_words(post["content"].partition("\n\n— ")[0]), [])
+            if not ids:
+                continue
+            if any(i in taken for i in ids):
+                print(f"warning: {post['id']} repeats a quote that is already used: {post['content'][:60]!r}")
+                continue
+            quote = next((waiting.pop(i) for i in ids if i in waiting), {"id": ids[0]})
+            changes += save(quote, post)
+            taken[quote["id"]] = quote
+
+    for quote in waiting.values():
         if release:
-            client.d1("DELETE FROM posts WHERE id = ? AND postflare_id IS NULL", row["id"])
-            changes += 1
-            print(f"quote {quote}: released, it never reached Postflare")
+            changes += free(quote, "it never reached Postflare")
         else:
-            print(f"warning: quote {quote} is reserved but not in Postflare; run sync.py --release to free it")
-    return changes
+            print(f"warning: quote {quote['id']} is reserved but not in Postflare; run sync.py --release to free it")
+    return changes, list(posts.values())
 
 
 if __name__ == "__main__":
@@ -113,4 +82,4 @@ if __name__ == "__main__":
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
     client = Client(load_config())
-    print(f"{sync(client, *client.account(), release=args.release)} changes")
+    print(f"{sync(client, client.account(), release=args.release)[0]} changes")
